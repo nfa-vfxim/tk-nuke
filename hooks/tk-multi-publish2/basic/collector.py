@@ -333,7 +333,7 @@ class NukeSessionCollector(HookBaseClass):
             if not result:
                 continue
 
-            render_path, sequence_files = result
+            render_path, sequence_files, older_version = result
 
             item_info = super(NukeSessionCollector, self)._get_item_info(
                 render_path
@@ -356,6 +356,13 @@ class NukeSessionCollector(HookBaseClass):
                 output_name,
                 node.name(),
             )
+            if older_version:
+                # NFA: render of the previous script version, see
+                # _find_sg_writenode_render
+                display_name += " - render from v%03d (script is v%03d)" % (
+                    version_number,
+                    version_number + 1,
+                )
 
             # Set publish name
             publish_name = publisher.util.get_publish_name(render_path)
@@ -390,6 +397,10 @@ class NukeSessionCollector(HookBaseClass):
             # switching natively.
             item.context_change_allowed = False
 
+            if older_version:
+                # never published by accident
+                item.checked = False
+
             self.logger.info("Collected file: %s" % (render_path,))
 
     def _find_sg_writenode_render(self, publisher, sg_writenode_app, node):
@@ -403,7 +414,13 @@ class NukeSessionCollector(HookBaseClass):
         :param publisher: The publisher app
         :param sg_writenode_app: The tk-nuke-writenode app
         :param node: The sg write node
-        :returns: Tuple of (render path, list of frame files) or None
+        NFA: when neither has frames, the previous version of the current
+        path (vN-1) is tried too - one version back, never further - for a
+        script that was saved up after rendering without the rendered path
+        being stored. That one is returned with older_version True.
+
+        :returns: Tuple of (render path, list of frame files, older_version)
+            or None
         """
         candidates = []
 
@@ -450,8 +467,34 @@ class NukeSessionCollector(HookBaseClass):
                 # the newest render is published, don't collect older ones
                 return None
 
-            return render_path, sequence_files
+            return render_path, sequence_files, False
 
+        # NFA: one version back
+        previous_path = _previous_version_path(sg_writenode_app, node, current_path)
+        if not previous_path or any(
+            _same_path(previous_path, c) for c in candidates
+        ):
+            return None
+        render_directory = os.path.dirname(previous_path)
+        if not os.path.isdir(render_directory):
+            return None
+        for sequence_path, files in publisher.util.get_frame_sequences(
+            render_directory
+        ):
+            if _same_path(sequence_path, previous_path):
+                if hasattr(sg_writenode_app, "get_path_published_status"):
+                    if sg_writenode_app.get_path_published_status(previous_path):
+                        return None
+                self.logger.info(
+                    "Nothing rendered at the current version of %s; offering "
+                    "the previous version (unchecked): %s"
+                    % (node.name(), previous_path)
+                )
+                return (
+                    previous_path,
+                    [f.replace(os.sep, "/") for f in files],
+                    True,
+                )
         return None
 
     def _get_node_colorspace(self, node):
@@ -470,6 +513,25 @@ class NukeSessionCollector(HookBaseClass):
         if cs.startswith("default (") and cs.endswith(")"):
             cs = cs[9:-1]
         return cs
+
+
+def _previous_version_path(sg_writenode_app, node, current_path):
+    """
+    NFA: the render path of *node* one version lower than *current_path*,
+    or None.
+    """
+    if not current_path:
+        return None
+    try:
+        template = sg_writenode_app.get_node_render_template(node)
+        fields = template.get_fields(current_path)
+        version = fields.get("version")
+        if not version or version <= 1:
+            return None
+        fields["version"] = version - 1
+        return template.apply_fields(fields).replace(os.sep, "/")
+    except Exception:
+        return None
 
 
 def _session_path():
