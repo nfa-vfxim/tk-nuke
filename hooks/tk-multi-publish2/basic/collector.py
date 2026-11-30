@@ -408,6 +408,125 @@ class NukeSessionCollector(HookBaseClass):
                             self.logger.info(
                                 "Collected file: %s" % (render_path,)
                             )
+                            break
+                    else:
+                        # NFA: nothing rendered at this version. The script
+                        # may have been saved up after rendering (vN+1), so
+                        # look one version back - never further.
+                        self._collect_previous_version_render(
+                            parent_item,
+                            node,
+                            sg_writenode_app,
+                            render_template,
+                            render_path_fields,
+                            item_info,
+                            first_frame,
+                            last_frame,
+                        )
+
+    def _collect_previous_version_render(
+        self,
+        parent_item,
+        node,
+        sg_writenode_app,
+        render_template,
+        render_path_fields,
+        item_info,
+        first_frame,
+        last_frame,
+    ):
+        """
+        NFA: collect the render of the previous script version (vN-1) of an
+        sg write node whose own render path (vN) has no frames. Only one
+        version back, only when those frames are not published yet, and the
+        item starts unchecked so it is never published by accident.
+        """
+        publisher = self.parent
+        version = render_path_fields.get("version")
+        if not version or version <= 1:
+            return
+
+        previous_fields = dict(render_path_fields)
+        previous_fields["version"] = version - 1
+        try:
+            previous_path = render_template.apply_fields(previous_fields)
+        except Exception as exc:
+            self.logger.debug(
+                "Could not build the v%03d render path for %s: %s"
+                % (version - 1, node.name(), exc)
+            )
+            return
+        previous_path = previous_path.replace(os.sep, "/")
+
+        render_directory = os.path.dirname(previous_path)
+        if not os.path.isdir(render_directory):
+            return
+
+        sequence_files = None
+        for image_sequence in publisher.util.get_frame_sequences(
+            render_directory
+        ):
+            if image_sequence[0].replace(os.sep, "/") == previous_path:
+                sequence_files = [
+                    f.replace(os.sep, "/") for f in image_sequence[1]
+                ]
+                break
+        if not sequence_files:
+            return
+
+        # already published: nothing to offer
+        try:
+            if sgtk.util.find_publish(
+                publisher.sgtk, [previous_path], only_fields=["id"]
+            ):
+                self.logger.debug(
+                    "v%03d render of %s is already published."
+                    % (version - 1, node.name())
+                )
+                return
+        except Exception as exc:
+            self.logger.debug("Could not check for an existing publish: %s" % exc)
+
+        item_type = "%s.sequence" % (item_info["item_type"],)
+        type_display = "%s Sequence" % (item_info["type_display"],)
+        output_name = render_path_fields.get("output")
+        display_name = "%s (%s) - render from v%03d (script is v%03d)" % (
+            output_name,
+            node.name(),
+            version - 1,
+            version,
+        )
+
+        item = parent_item.create_item(item_type, type_display, display_name)
+        item.set_icon_from_path(item_info["icon_path"])
+        item.set_thumbnail_from_path(sequence_files[0])
+        item.thumbnail_enabled = False
+
+        item.properties["path"] = previous_path
+        item.properties["sequence_paths"] = sequence_files
+        item.properties["publish_name"] = publisher.util.get_publish_name(
+            previous_path
+        )
+        item.properties["publish_version"] = version - 1
+        item.properties[
+            "publish_template"
+        ] = sg_writenode_app.get_node_publish_template(node)
+        item.properties[
+            "work_template"
+        ] = sg_writenode_app.get_node_render_template(node)
+        item.properties["colorspace"] = sg_writenode_app.get_colorspace(node)
+        item.properties["first_frame"] = first_frame
+        item.properties["last_frame"] = last_frame
+        item.properties["sg_writenode"] = node
+        item.context_change_allowed = False
+
+        # never published by accident
+        item.checked = False
+
+        self.logger.info(
+            "Collected previous version render (unchecked): %s"
+            % (previous_path,)
+        )
 
     def _get_node_colorspace(self, node):
         """
